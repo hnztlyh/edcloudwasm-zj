@@ -6,7 +6,7 @@ use core::panic::PanicInfo;
 // 内存布局与全局状态（紧凑版）
 // ==========================================
 
-/// RESULT 槽位分配（WASM 与 JS 共享的 37 个状态标志/返回值）：
+/// RESULT 槽位分配（WASM 与 JS 共享的 35 个状态标志/返回值）：
 /// --- 全局配置区域 ---
 /// [0]: 是否启用 VLESS UUID 验证（1：启用）
 /// [1]: 是否启用 Trojan 密码 Hash 验证（1：启用）
@@ -35,12 +35,11 @@ use core::panic::PanicInfo;
 /// [24]: Turn 参数偏移,   [25]: Turn 参数长度
 /// [26]: Https 参数偏移,  [27]: Https 参数长度
 /// [28]: TxtIP 参数偏移,  [29]: TxtIP 参数长度
-/// [30]: Speed 参数偏移,  [31]: Speed 参数长度
-/// [32]: Turns 参数偏移,  [33]: Turns 参数长度
-/// [34]: SSTP 参数偏移,   [35]: SSTP 参数长度
-/// [36]: AI 域名标志（parseProtocolWasm 成功解析请求头时更新，1：匹配）
-static mut RESULT: [i32; 37] = {
-    let mut r = [0; 37];
+/// [30]: Turns 参数偏移,  [31]: Turns 参数长度
+/// [32]: SSTP 参数偏移,   [33]: SSTP 参数长度
+/// [34]: AI 域名标志（parseProtocolWasm 成功解析请求头时更新，1：匹配）
+static mut RESULT: [i32; 35] = {
+    let mut r = [0; 35];
     r[13] = 1; // 默认启用 SNI 嗅探
     r
 };
@@ -81,34 +80,14 @@ pub unsafe extern "C" fn getSocks5AuthPtr() -> *const u8 {
     core::ptr::addr_of!(SOCKS5_AUTH) as *const u8
 }
 
-/// 生成随机大小写的 proxy 域名（proxy.zjcloud.us.ci），写入 COMMON_BUF 并返回长度（19）
-/// 使用纯数字码表和位运算处理，不包含明文字符串
-static mut RNG_STATE: u32 = 0x853c49e6;
-
+/// 返回固定的 proxy 域名（proxy.zjcloud.us.ci），写入 COMMON_BUF（19 字节）
+/// 使用纯数字码表，不包含明文字符串
 #[no_mangle]
 pub unsafe extern "C" fn getProxyHostWasm() {
-    // 用 3 行 Xorshift 伪随机算法推进状态
-    let mut rand = RNG_STATE;
-    rand ^= rand << 13;
-    rand ^= rand >> 17;
-    rand ^= rand << 5;
-    RNG_STATE = rand;
-
-    let p = COMMON_BUF.as_mut_ptr();
     const CODES: [u8; 19] = [
-        112, 114, 111, 120, 121, 46, 122, 106, 99, 108, 111, 117, 100, 46, 117, 115, 46, 99, 105,
+        80, 82, 79, 120, 89, 46, 90, 74, 67, 108, 79, 85, 100, 46, 85, 83, 46, 99, 73,
     ];
-    let mut i = 0usize;
-    while i < 19 {
-        let c = *CODES.get_unchecked(i);
-        if c != 46 {
-            *p.add(i) = c ^ (((rand & 1) << 5) as u8);
-            rand >>= 1;
-        } else {
-            *p.add(i) = 46;
-        }
-        i += 1;
-    }
+    core::ptr::copy_nonoverlapping(CODES.as_ptr(), COMMON_BUF.as_mut_ptr(), CODES.len());
 }
 
 // ==========================================
@@ -227,7 +206,7 @@ unsafe fn is_ai_domain(addr_type: i32, addr_off: usize, addr_len: usize) -> bool
 
 #[inline(always)]
 unsafe fn set_ai_result(addr_type: i32, addr_off: usize, addr_len: i32) {
-    set_res(36, if is_ai_domain(addr_type, addr_off, addr_len as usize) { 1 } else { 0 });
+    set_res(34, if is_ai_domain(addr_type, addr_off, addr_len as usize) { 1 } else { 0 });
 }
 
 /// 对 VLESS、Trojan 和 Shadowsocks 用 ClientHello SNI 补充 IP 目标的 AI 判断。
@@ -596,7 +575,7 @@ unsafe fn apply_sni_sniff(
 #[no_mangle]
 pub unsafe extern "C" fn parseProtocolWasm(chunk_len: i32, step: i32) -> bool {
     let len = chunk_len as usize;
-    *RESULT.get_unchecked_mut(36) = 0; // 每次解析前清除 AI 域名标志
+    *RESULT.get_unchecked_mut(34) = 0; // 每次解析前清除 AI 域名标志
     *RESULT.get_unchecked_mut(12) = 0; // [12] 回包长度归零
     *RESULT.get_unchecked_mut(4) = 0; // [4] SOCKS5 下一步状态归零
     *RESULT.get_unchecked_mut(14) = 0; // [14] 是否需要更多数据归零（0：不需要，1：需要）
@@ -1256,8 +1235,7 @@ struct UrlKeyDef {
     is_g: bool,
 }
 
-static URL_PARSE_KEYS: [UrlKeyDef; 25] = [
-    UrlKeyDef { buf: b"speed", res_idx: 30, is_g: false },
+static URL_PARSE_KEYS: [UrlKeyDef; 24] = [
     UrlKeyDef { buf: b"gs5", res_idx: 15, is_g: true },
     UrlKeyDef { buf: b"s5all", res_idx: 15, is_g: true },
     UrlKeyDef { buf: b"ghttp", res_idx: 17, is_g: true },
@@ -1266,12 +1244,12 @@ static URL_PARSE_KEYS: [UrlKeyDef; 25] = [
     UrlKeyDef { buf: b"nat64all", res_idx: 19, is_g: true },
     UrlKeyDef { buf: b"httpall", res_idx: 17, is_g: true },
     UrlKeyDef { buf: b"httpsall", res_idx: 26, is_g: true },
-    UrlKeyDef { buf: b"gturns", res_idx: 32, is_g: true },
-    UrlKeyDef { buf: b"turnsall", res_idx: 32, is_g: true },
+    UrlKeyDef { buf: b"gturns", res_idx: 30, is_g: true },
+    UrlKeyDef { buf: b"turnsall", res_idx: 30, is_g: true },
     UrlKeyDef { buf: b"gturn", res_idx: 24, is_g: true },
     UrlKeyDef { buf: b"turnall", res_idx: 24, is_g: true },
-    UrlKeyDef { buf: b"gsstp", res_idx: 34, is_g: true },
-    UrlKeyDef { buf: b"sstpall", res_idx: 34, is_g: true },
+    UrlKeyDef { buf: b"gsstp", res_idx: 32, is_g: true },
+    UrlKeyDef { buf: b"sstpall", res_idx: 32, is_g: true },
     UrlKeyDef { buf: b"s5", res_idx: 15, is_g: false },
     UrlKeyDef { buf: b"socks", res_idx: 15, is_g: false },
     UrlKeyDef { buf: b"http", res_idx: 17, is_g: false },
@@ -1279,9 +1257,9 @@ static URL_PARSE_KEYS: [UrlKeyDef; 25] = [
     UrlKeyDef { buf: b"txtip", res_idx: 28, is_g: false },
     UrlKeyDef { buf: b"ip", res_idx: 21, is_g: false },
     UrlKeyDef { buf: b"nat64", res_idx: 19, is_g: false },
-    UrlKeyDef { buf: b"turns", res_idx: 32, is_g: false },
+    UrlKeyDef { buf: b"turns", res_idx: 30, is_g: false },
     UrlKeyDef { buf: b"turn", res_idx: 24, is_g: false },
-    UrlKeyDef { buf: b"sstp", res_idx: 34, is_g: false },
+    UrlKeyDef { buf: b"sstp", res_idx: 32, is_g: false },
 ];
 
 /// 解析 URL 参数并提取配置
@@ -1291,7 +1269,7 @@ pub unsafe extern "C" fn parseUrlWasm(url_len: i32) {
     let data_ptr = COMMON_BUF.as_ptr();
     let mut is_all = false;
 
-    for idx in [15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35] {
+    for idx in [15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
         set_res(idx, -1);
     }
 
@@ -1330,7 +1308,7 @@ pub unsafe extern "C" fn parseUrlWasm(url_len: i32) {
 
         let mut matched = false;
         // [循环] 参数匹配
-        for j in 0..25 {
+        for j in 0..24 {
             let key = URL_PARSE_KEYS.get_unchecked(j);
             let k_len = key.buf.len();
 

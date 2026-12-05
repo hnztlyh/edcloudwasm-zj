@@ -1911,13 +1911,9 @@ const urlListCacheDict = new Map(), urlListCacheKeys = new Array(urlParamCacheLi
 let urlListCacheIndex = 0;
 const portMap = {1: 1080, 2: 80, 5: 3478, 6: 443, 7: 5349};
 const establishTcpConnection = async (parsedRequest, request) => {
-    let u = request.url, clean = u.slice(u.indexOf('/', 10) + 1), l = clean.length, list = [];
-    if (l > 3 && clean.charCodeAt(l - 4) === 47 && clean.charCodeAt(l - 3) === 84 && clean.charCodeAt(l - 2) === 117 && clean.charCodeAt(l - 1) === 110) {
-        clean = clean.slice(0, l - 4);
-    } else {
-        const c = clean.charCodeAt(l - 1);
-        if (c === 47 || c === 61) clean = clean.slice(0, l - 1);
-    }
+    let u = request.url, clean = u.slice(u.indexOf('/', 10) + 1), list = [];
+    const c = clean.charCodeAt(clean.length - 1);
+    if (c === 47 || c === 61) clean = clean.slice(0, -1);
     let cachedResult = urlListCacheDict.get(clean);
     if (cachedResult !== undefined) {
         list = cachedResult.list;
@@ -1999,7 +1995,7 @@ const establishTcpConnection = async (parsedRequest, request) => {
 const manualPipe = async (readable, writable, close) => {
     const safeBufferSize = bufferSize - maxChunkLen, checkInterval = wsHighWaterMark >> 1;
     let bufferView = new Uint8Array(bufferSize), spareBuffer = new ArrayBuffer(maxChunkLen);
-    let offset = 0, transferred = checkInterval, timerId = null, isReading = false, needsFlush = false, protectFlush = false, done, value;
+    let offset = 0, transferred = checkInterval, timerId = null, isReading = false, needsFlush = false, protectFlush = false, waitMs = 4, chunkLen = 0, done, value;
     const flushBuffer = () => {
         if (isReading) return needsFlush = true;
         if (offset > 0) (writable.send(bufferView.subarray(0, offset)), transferred += offset, offset = 0);
@@ -2008,13 +2004,6 @@ const manualPipe = async (readable, writable, close) => {
     const reader = readable.getReader({mode: 'byob'});
     try {
         while (true) {
-            if (transferred >= checkInterval) {
-                transferred = 0;
-                while (writable.bufferedAmount > wsHighWaterMark) {
-                    if (writable.readyState !== undefined && writable.readyState !== 1) throw new Error("socket closed");
-                    await scheduler.wait(4);
-                }
-            }
             if (offset > 0 && protectFlush) {
                 ({done, value} = await reader.read(new Uint8Array(spareBuffer, 0, maxChunkLen)));
                 bufferView.set(value, offset), spareBuffer = value.buffer;
@@ -2024,8 +2013,17 @@ const manualPipe = async (readable, writable, close) => {
                 isReading = false, bufferView = new Uint8Array(value.buffer);
             }
             if (done) break;
-            const chunkLen = value.byteLength;
-            offset += chunkLen, needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = chunkLen < maxChunkLen, timerId ||= setTimeout(flushBuffer, 2));
+            chunkLen = value.byteLength, chunkLen < maxChunkLen && (waitMs = 4), offset += chunkLen;
+            needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = chunkLen < maxChunkLen, timerId ||= setTimeout(flushBuffer, waitMs >> 2));
+            if (transferred >= checkInterval) {
+                if (writable.bufferedAmount > wsHighWaterMark) {
+                    do {
+                        if (writable.readyState !== 1) throw new Error("socket closed");
+                        await scheduler.wait(waitMs), waitMs < 256 && (waitMs <<= 1);
+                    } while (writable.bufferedAmount > checkInterval);
+                }
+                transferred = 0, waitMs > 4 && (waitMs >>= 1);
+            }
         }
     } catch {offset = 0, close?.()} finally {isReading = false, flushBuffer()}
 };
@@ -2133,14 +2131,38 @@ const handleSession = async (chunk, state, request, writable, close, isEarlyData
                 });
             };
             state.ssResponseSalt?.length && writable.send(state.ssResponseSalt), state.ssResponseSalt = null;
-            (async () => {
-                const ssSendQueue = createAsyncMicrotaskQueue(async (chunk) => {
+            let pendingBytes = 0, ssClosed = false;
+            const isOpen = () => writable.readyState === undefined || writable.readyState === 1;
+            const closeAll = () => {
+                if (ssClosed) return;
+                ssClosed = true, pendingBytes = 0;
+                try {state.tcpSocket?.close?.()} catch {}
+                close();
+            };
+            const ssSendQueue = createAsyncMicrotaskQueue(async (chunk) => {
+                const plainLen = chunk.byteLength;
+                try {
                     const encrypted = await ssAeadEncryptChunks(state.ssOutbound, chunk);
-                    encrypted.byteLength && writable.send(encrypted);
-                }, close);
-                state.tcpSocket.extra?.length && ssSendQueue(state.tcpSocket.extra);
-                await manualPipe(state.tcpSocket.readable, {send: chunk => ssSendQueue(chunk.slice())}, close);
-            })().catch(close);
+                    encrypted.byteLength && isOpen() && writable.send(encrypted);
+                } finally {
+                    ssClosed || (pendingBytes -= plainLen);
+                }
+            }, closeAll);
+            const ssWritable = {
+                get readyState() {return ssClosed ? 3 : writable.readyState},
+                get bufferedAmount() {
+                    return ssClosed ? Number.MAX_SAFE_INTEGER : (writable.bufferedAmount || 0) + pendingBytes;
+                },
+                send(chunk) {
+                    if (ssClosed) return;
+                    if (!isOpen()) return closeAll();
+                    const len = chunk.byteLength;
+                    if (!len) return;
+                    pendingBytes += len, ssSendQueue(chunk.slice());
+                }
+            };
+            state.tcpSocket.extra?.length && (pendingBytes += state.tcpSocket.extra.byteLength, ssSendQueue(state.tcpSocket.extra));
+            manualPipe(state.tcpSocket.readable, ssWritable, closeAll).catch(closeAll);
         } else {
             if (state.tcpSocket.extra?.length) await writable.send(state.tcpSocket.extra);
             state.tcpWriter = bufferedTcpWriter;
